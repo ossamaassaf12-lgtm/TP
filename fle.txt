@@ -1,142 +1,54 @@
-1. Install Guest Additions inside Ubuntu
+1. Copy the script and clean it
+bash
+cp /path/to/purge_syslog.sh /root/Scripts/
+sed -i 's/\r$//' /root/Scripts/purge_syslog.sh     # only matters if the file came from Windows
+2. Put in the coessi password
+bash
+nano /root/Scripts/purge_syslog.sh
 
-Shared folders don't work without them. In the Ubuntu VM, open a terminal:
+Change line 10 to the same coessi password you put in creation_base_syslog.sh (COESSI_PASSWD):
 
 bash
-sudo apt update
-sudo apt install -y build-essential dkms linux-headers-$(uname -r)
+MYSQL_PASSWD='your coessi password'
 
-Then, in the VirtualBox window menu, go to Devices → Insert Guest Additions CD image… and run:
+Save with Ctrl+O and Enter, then quit with Ctrl+X. Leave the other settings as they are: MYSQL_USER="coessi", RETENTION=365.
+
+3. Protect it
+bash
+chown root:root /root/Scripts/purge_syslog.sh
+chmod 700 /root/Scripts/purge_syslog.sh
+4. Test it by hand
+bash
+/root/Scripts/purge_syslog.sh
+echo $?                              # 0 = OK, 1 = error, 2 = already running
+tail -n 20 /var/log/purge_syslog.log
+
+On a new PC the log should say there are no records older than 365 days and end with code retour 0. That's normal, because the database is empty.
+
+If you get code 1 and the log mentions Access denied, the password doesn't match the one in the creation script.
+
+5. Schedule it with cron
+bash
+apt install cron          # only needed on a minimal Debian; harmless otherwise
+crontab -e
+
+The first time, it asks which editor to use. Type the number for nano. At the bottom of the file, add these two lines:
+
+0 3 * * * /root/Scripts/purge_syslog.sh
+@reboot sleep 120 && /root/Scripts/purge_syslog.sh
+
+Save and quit (Ctrl+O, Enter, Ctrl+X). Then check:
 
 bash
-sudo /media/$USER/VBox_GAs_*/VBoxLinuxAdditions.run
-sudo reboot
+crontab -l
 
-If the CD doesn't mount by itself, open it from the Files app first.
+Both lines should appear. The purge now runs every night at 3:00 and 2 minutes after each reboot.
 
-2. Set up the shared folder in VirtualBox (on Windows)
-
-With the VM shut down or running, go to Settings → Shared Folders → the + icon:
-
-Folder Path: the Windows folder, e.g. C:\Users\You\Shared
-Folder Name: a short name with no spaces, e.g. shared
-Tick Auto-mount and Make Permanent
-Mount point: leave it empty, or use something like /home/youruser/shared
-3. Give your user permission (this is the most common fix)
-
-If the folder shows up but says "Permission denied", run:
-
+Final checks
 bash
-sudo usermod -aG vboxsf $USER
+ls -l /root/Scripts/*.sh       # both: -rwx------ root root
+ls /tmp/purge_syslog*          # should show nothing
 
-Then log out and back in, or reboot. The folder is usually at /media/sf_shared (the sf_ prefix plus the name you chose).
+You can skip steps 6 and 7 in the documentation on a new PC. There's no old .my_syslog.cnf file to delete, and the creation script already made the idx_receivedat index.
 
-4. If it still doesn't show up, mount it by hand
-bash
-mkdir -p ~/shared
-sudo mount -t vboxsf -o uid=$(id -u),gid=$(id -g) shared ~/shared
-
-To mount it automatically at every boot, add this line to /etc/fstab:
-
-shared  /home/youruser/shared  vboxsf  defaults,uid=1000,gid=1000  0  0
-Quick checks
-lsmod | grep vboxsf should print something. If it prints nothing, Guest Additions didn't install correctly. This often happens after a kernel update, so reinstall them (step 1).
-Make sure your VirtualBox version and Guest Additions version match.
-If you only need to move a few files, Devices → Drag and Drop → Bidirectional is a simpler option.
-
-If this doesn't fix it, tell me what you see: the exact error message, where the folder doesn't appear, or the output of lsmod | grep vboxsf.
-
-i want to solve the problem of drag and drop proble;
-
-Checking drag and drop troubleshooting options.
-
-Drag and drop in VirtualBox needs Guest Additions plus a few settings, and Ubuntu's default display system blocks it. Fix these in order:
-
-1. Turn it on
-
-With the VM running, go to Devices → Drag and Drop → Bidirectional. You can also set it permanently with the VM shut down: Settings → General → Advanced → Drag'n'Drop: Bidirectional.
-
-2. Install Guest Additions
-
-Drag and drop doesn't work without them. Follow step 1 from my previous message, then reboot.
-
-3. Switch Ubuntu from Wayland to Xorg (the most common cause)
-
-Recent Ubuntu versions use Wayland, and VirtualBox drag and drop doesn't support it. To switch:
-
-Log out.
-On the login screen, click your name, then click the ⚙ gear icon in the bottom-right corner.
-Choose "Ubuntu on Xorg" and log in.
-
-To check which one you're on:
-
-bash
-echo $XDG_SESSION_TYPE
-
-It should print x11, not wayland.
-
-To make Xorg the permanent default:
-
-bash
-sudo nano /etc/gdm3/custom.conf
-
-Remove the # in front of WaylandEnable=false, save the file, and reboot.
-
-4. Restart the drag-and-drop service if it stops working
-bash
-VBoxClient --draganddrop
-Tips
-Drop files onto an open Files (Nautilus) window. Dropping them on the desktop often fails.
-Windows → Ubuntu is much more reliable than Ubuntu → Windows.
-Make sure the VirtualBox and Guest Additions versions match (Help → About in VirtualBox, VBoxClient --version in Ubuntu).
-Large files or lots of files at once can fail. A shared folder works better for those.
-
-If it still doesn't work after switching to Xorg, tell me your Ubuntu version, your VirtualBox version and which direction fails.
-
-regibve me thesteps adgian
-
-Here are the steps again, in order:
-
-Step 1 – Turn on drag and drop
-In the VirtualBox window, go to Devices → Drag and Drop → Bidirectional.
-
-Step 2 – Install Guest Additions (in Ubuntu)
-Open a terminal and run:
-
-bash
-sudo apt update
-sudo apt install -y build-essential dkms linux-headers-$(uname -r)
-
-Next, in the VirtualBox menu, click Devices → Insert Guest Additions CD image…, then run:
-
-bash
-sudo /media/$USER/VBox_GAs_*/VBoxLinuxAdditions.run
-sudo reboot
-
-Step 3 – Switch to Xorg (very important)
-
-Log out of Ubuntu.
-Click your username.
-Click the ⚙ gear icon in the bottom-right corner.
-Choose "Ubuntu on Xorg".
-Log in.
-
-To check, run:
-
-bash
-echo $XDG_SESSION_TYPE
-
-It should say x11.
-
-Step 4 – Test it
-Open the Files app in Ubuntu and drag a file from Windows into that window. Don't drop it on the desktop.
-
-Step 5 – If it still fails
-Run:
-
-bash
-VBoxClient --draganddrop
-
-Then try again.
-
-Tell me which step doesn't work for you and I'll help you from there.
+Your documentation says the rule on the SI PASSI is to keep logs no more than three months, but the script uses RETENTION=365 (12 months). If three months is the rule that applies, change it to RETENTION=90. Otherwise, keep 365 as the documentation describes.
