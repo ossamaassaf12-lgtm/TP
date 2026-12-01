@@ -1,0 +1,16 @@
+# 1. Install the packages (answer "No" to the dbconfig-common question)
+apt update
+apt install mariadb-server rsyslog rsyslog-mysql
+
+# 2. Put the script in place (change the path to where the file is now)
+mkdir -p /root/Scripts
+cp /path/to/creation_base_syslog.sh /root/Scripts/
+sed -i 's/\r$//' /root/Scripts/creation_base_syslog.sh   # only matters if the file came from Windows
+
+# 3. Set the two passwords at the top of the script
+nano /root/Scripts/creation_base_syslog.sh
+
+# 4. Protect it and run it
+chown root:root /root/Scripts/creation_base_syslog.sh
+chmod 700 /root/Scripts/creation_base_syslog.sh
+/root/Scripts/creation_base_syslog.sh
