@@ -1,0 +1,72 @@
+
+HISTORIQUE DES MODIFICATIONS
+Version	Rédaction	Révision	Objet de la modification	Date de diffusion
+V1	MJR	-	Initialisation du document suite à la simplification du SI PASSI 2026.	06/11/2020
+V1.1	MJR	-	Changé le logo.	08/06/2026
+V1.2	MJR	-	Ajout de la désactivation dans le BIOS de la carte réseau des postes rédacteur, après installation.	21/09/2026
+
+SOMMAIRE
+1	Machines et supports de stockage externes	2
+2	Systèmes	4
+
+
+ 
+1	MACHINES ET SUPPORTS DE STOCKAGE EXTERNES
+Postes auditeur	Postes rédacteur	Raspberry PI	IMPRIMANTE	Supports de stockage externes	Objectif	Action	Mode Opératoire
+X					Empêcher un utilisateur de modifier la configuration de la machine.	Mettre un mot de passe d’accès au BIOS.	
+X					Interdire à la machine la connexion à un réseau sans fil.	Désactiver le WIFI et le Bluetooth dans le BIOS.	
+X					Désactiver les systèmes inutiles.	Désactiver la caméra et les systèmes audios dans le BIOS.	
+X				X	En cas de vol ou de perte, empêcher la divulgation des données relatives aux SI audités.	Chiffrer les unités de stockage des données.	Unités de stockage externe : Utilisation de VERACRYPT. 
+Disques durs des machines : Chiffrement à l’installation à l’aide de la commande Linux CRYPTSETUP, utilisation de VERACRYPT pour les postes sous Windows.
+X					Empêcher un utilisateur de démarrer sur un support externe (CD/DVD, USB).	Dans le BIOS, ne laisser que l’option « Démarrer sur le disque dur local ».	MESURE INUTILE : Le démarrage sur un support externe nécessite de toutes façons d’avoir le mot de passe d’accès au Bios. CETTE MESURE N’EST PAS IMPLEMENTEE.
+	X				Empêcher toute connexion à un réseau d’un poste rédacteur.	Désactivation dans le BIOS de la carte réseau.	Attention : Les postes rédacteur sont d’abord installés (Windows et Pack Office) à l’aide d’Internet. Puis leur carte réseau est désactivée, et les mises à jour ultérieures se font sans Internet.
+
+
+ 
+2	SYSTEMES
+Système hôte poste pentester	Système poste rédacteur	VM-modèle de pentest	RASPBERRY PI	Objectif	Action	Mode opératoire
+X	X	X	X	Rendre difficile le craquage du mot de passe ; réduire sa probabilité de divulgation.	Obliger les utilisateurs à saisir un mot de passe fort (taille + complexité du mot de passe).
+La politique à mettre en place est la suivante :
+- 14 caractères minimum
+- Au moins une minuscule
+- Au moins une majuscule
+- Au moins un chiffre
+- Au moins un caractère spécial
+Attention : Ne pas requérir un changement périodique des mots de passe de l’enveloppe de secours.	Sous Linux :
+Configuration de PAM.
+Modification des options dans le fichier « /etc/login.defs » (Fichier de configuration sous Linux).
+Sous Windows :
+Modification des paramètres des utilisateurs.
+Paramétrage de la complexité du mot de passe dans « Stratégie de sécurité locale » puis « Stratégies de comptes » puis « Stratégie de mot de passe ».
+X	X	X		Empêcher un utilisateur non autorisé de lire les informations présentes à l’écran ou d’accéder au système en l’absence de l’utilisateur.	Verrouiller automatiquement l’écran en cas d’inactivité de l’utilisateur.	Sous Windows comme sous Linux :
+Modification des paramètres de session.
+
+Sous linux, la commande : “systemctl unmask sleep.target hibernate.target suspend.target” réactive la mise en veille préalablement désactivée.
+
+La mise en veille ne peut pas être activée sur le système hôte : ceci est incompatible avec son rôle de serveur.
+	X			Limiter les possibilités d’un attaquant.	Supprimer les outils et services qui ne sont pas nécessaires.	Sous Windows :
+Suppression de : Assistance à distance, smb v1, bureau à distance, XBOX, jeux, Microsoft OneDrive, Téléphonie, bluetooth, IPV6.
+ATTENTION : Pas de suppression du bureau à distance pour VMBURS.
+X			X	Limiter les possibilités d’un attaquant.	Supprimer les outils et services qui ne sont pas nécessaires.	Sous Linux :
+Suppression de : telnet, VLC, LibreOffice, bluetooth, IPV6.
+Attention : IpV6 doit être laissé actif sur la VM-Modèle de pentest, car nécessaire à certaines attaques.
+Commandes :
+« apt purge '*telnet*' »
+X		X	X	Limiter les possibilités d’un attaquant.	Désactiver les services en écoute qui ne sont pas utilisés.	Sous Linux :
+Désactivation des services AVAHI (Auto-configuration réseau), CUPS (Serveur d’impression), RPC (Remote Procedure Call).
+Attention : RPC doit être laissé actif sur la VM-Modèle de pentest, car nécessaire à certaines attaques.
+Commandes :
+« apt purge avahi-daemon »
+Remarque : La simple désactivation du service ne fonctionne pas.
+X	X	X	X	Empêcher une infection virale.	Installer un antivirus.	Sous Linux :
+ClamAV.
+Sous Windows :
+Windows Defender (préinstallé).
+X	X		X	Empêcher une infection virale via un support externe.
+Empêcher un boot depuis un système externe.	Désactiver l’exécution automatique des CD et clés USB.	Sous Windows comme sous Linux :
+Modifier les paramètres des périphériques externes.
+X				N’autoriser que les connexions entrantes nécessaires.	Configuration du pare-feu local de la machine.	iptables
+X				Réduire les incohérences de synchronisation de l’heure et l’adapter au SI PASSI.	Désactivation des services NTP.	Mode opératoire (Linux) :
+systemctl disable ntp && systemctl stop ntp
+
+
