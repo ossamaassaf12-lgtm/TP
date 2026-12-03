@@ -1,0 +1,678 @@
+#!/bin/bash
+# =============================================================================
+#  passi_collect_ubuntu.sh
+#  PASSI evidence collection - Ubuntu pentest VM
+#  Collects: commands run, tool outputs and results, tool inventory, context
+#
+#  Usage :  bash passi_collect_ubuntu.sh
+#     Nothing to prepare, no argument needed. It asks for sudo by itself.
+#     Optional:  bash passi_collect_ubuntu.sh [START_DATE] [AUDIT_DIR ...]
+#       START_DATE : YYYY-MM-DD, default = date the VM was installed
+#       AUDIT_DIR  : extra folder(s) to copy in full
+#
+#  Output :  on the auditor's Desktop: .tgz archive + .sha256 + report
+# =============================================================================
+
+# ---------- Become root automatically ---------------------------------------
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[*] Root rights needed, asking sudo..."
+    exec sudo bash "$(readlink -f "$0")" "$@"
+fi
+
+# nothing in this script reads the keyboard: a command given no file
+# (e.g. an empty log list) must not wait for input
+exec < /dev/null
+
+# ---------- Settings ---------------------------------------------------------
+# default start date = VM installation date (so every audit file is included)
+install_date() {
+    local d
+    for f in /var/log/installer /var/log/installer/syslog /etc/machine-id /etc/hostname; do
+        if [ -e "$f" ]; then
+            d="$(date -r "$f" +%F 2>/dev/null)"
+            # ignore impossible dates (files with a reset timestamp)
+            [ -n "$d" ] && [ "${d:0:4}" -ge 2020 ] && { echo "$d"; return; }
+        fi
+    done
+    date -d '365 days ago' +%F
+}
+START_DATE="${1:-$(install_date)}"
+[ "$#" -gt 0 ] && shift
+AUDIT_DIRS=("$@")
+STAMP="$(date +%F_%H%M%S)"
+HOST="$(hostname)"
+OUT="/root/passi_vm_${HOST}_${STAMP}"
+REPORT="$OUT/00_REPORT.txt"
+
+# file types searched in home folders, /tmp, /opt (since START_DATE)
+RESULT_PATTERNS=(
+  '*.nmap' '*.gnmap' '*.xml'                      # nmap (xml filtered below)
+  '*.pcap' '*.pcapng' '*.cap'                     # network captures
+  '*.burp'                                        # Burp projects
+  '*.cast' 'typescript*' 'tmux-*.log'             # terminal recordings
+  '*.ctb' '*.ctd'                                 # CherryTree notes
+  '*.potfile' 'john.pot'                          # cracked hashes
+  '*ffuf*' '*gobuster*' '*feroxbuster*' '*dirb*'  # web fuzzing
+  '*nuclei*' '*nikto*' '*wpscan*' '*whatweb*'     # web scanners
+  '*hydra*' '*sqlmap*' '*enum4linux*' '*testssl*' '*sslscan*'
+  '*masscan*' '*rustscan*' '*kerbrute*' '*bloodhound*' '*_BloodHound*.zip'
+)
+# folders never searched (caches, browsers, libraries)
+PRUNE=()
+for d in .cache .mozilla snap .local/lib node_modules go/pkg .cargo .rustup .npm \
+         .gradle .m2 .vscode .config/google-chrome .config/chromium \
+         .local/share/Trash site-packages dist-packages .git nuclei-templates \
+         .local/share/nuclei-templates locale po __pycache__ .virtualenvs venv .venv; do
+    PRUNE+=(-o -path "*/$d")
+done
+PRUNE=("${PRUNE[@]:1}")
+
+# ---------- Checks -----------------------------------------------------------
+if ! date -d "$START_DATE" >/dev/null 2>&1; then
+    echo "[!] Bad date '$START_DATE' (expected YYYY-MM-DD). Using the VM install date."
+    START_DATE="$(install_date)"
+fi
+
+umask 077
+mkdir -p "$OUT"/{01_commands,02_tool_outputs,03_results_found,04_screenshots,05_tools_inventory,06_context,07_exegol_docker}
+
+# ---------- Helpers ----------------------------------------------------------
+log()  { echo "[$(date +%T)] $*" | tee -a "$REPORT"; }
+ok()   { log "  [OK]      $*"; }
+miss() { log "  [MISSING] $*"; }
+
+# copy keeping the original full path (dest/home/user/...)
+grabp() {           # grabp <destination_folder> <path...>
+    local dest="$1"; shift
+    local p found=0
+    for p in "$@"; do
+        if [ -e "$p" ]; then
+            cp -a --parents "$p" "$dest"/ 2>/dev/null && ok "$p"
+            found=1
+        fi
+    done
+    [ "$found" -eq 0 ] && [ "$#" -gt 0 ] && miss "$1"
+    return 0
+}
+
+run() {             # run <output_file> <command...>
+    local file="$1"; shift
+    if command -v "$1" >/dev/null 2>&1; then
+        timeout 60 "$@" < /dev/null > "$file" 2>&1
+        ok "$* -> $(basename "$file")"
+    else
+        miss "command '$1' not found"
+    fi
+}
+
+# bash history "#<epoch>" lines -> readable timeline
+bash_timeline() {   # bash_timeline <history_file>
+    local ts=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^#([0-9]{9,11})$ ]]; then
+            ts="$(date -d "@${BASH_REMATCH[1]}" '+%F %T %z')"
+        else
+            printf '%-26s %s\n' "${ts:-[no timestamp]}" "$line"
+            ts=""
+        fi
+    done < "$1"
+}
+
+# zsh extended history ": <epoch>:<duration>;command" -> readable timeline
+zsh_timeline() {    # zsh_timeline <history_file>
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^:\ ([0-9]{9,11}):([0-9]+)\;(.*)$ ]]; then
+            printf '%-26s %s  (duration %ss)\n' \
+              "$(date -d "@${BASH_REMATCH[1]}" '+%F %T %z')" "${BASH_REMATCH[3]}" "${BASH_REMATCH[2]}"
+        else
+            printf '%-26s %s\n' "[no timestamp]" "$line"
+        fi
+    done < "$1"
+}
+
+# home folders of root + real users (UID >= 1000)
+HOMES=()
+while IFS=: read -r uname _ uid _ _ uhome _; do
+    if [ "$uid" -eq 0 ] || { [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ]; }; then
+        [ -d "$uhome" ] && HOMES+=("$uname:$uhome")
+    fi
+done < <(getent passwd)
+
+# ---------- Header -----------------------------------------------------------
+{
+echo "============================================================"
+echo " PASSI evidence collection - Ubuntu pentest VM"
+echo "============================================================"
+echo " Host        : $HOST"
+echo " Date        : $(date --iso-8601=seconds)"
+echo " Run by      : ${SUDO_USER:-root}"
+echo " Audit start : $START_DATE"
+echo " Audit dirs  : ${AUDIT_DIRS[*]:-(none given)}"
+echo " Users       : $(printf '%s ' "${HOMES[@]%%:*}")"
+echo " OS          : $(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
+echo " Kernel      : $(uname -r)"
+echo "============================================================"
+} > "$REPORT"
+
+shopt -s nullglob
+
+# =============================================================================
+# 1. COMMANDS RUN (shell histories + timelines)
+# =============================================================================
+log "1. Commands run"
+D="$OUT/01_commands"
+for entry in "${HOMES[@]}"; do
+    u="${entry%%:*}"; h="${entry#*:}"
+    UD="$D/$u"; mkdir -p "$UD"
+
+    if [ -f "$h/.bash_history" ]; then
+        cp -a "$h/.bash_history" "$UD/bash_history_raw.txt"
+        bash_timeline "$h/.bash_history" > "$UD/bash_history_timeline.txt"
+        if grep -qE '^#[0-9]{9,11}$' "$h/.bash_history"; then
+            ok "$u: bash history ($(grep -vcE '^#[0-9]+$' "$h/.bash_history") commands, with timestamps)"
+        else
+            log "  [WARNING] $u: bash history has NO timestamps (HISTTIMEFORMAT was not set)"
+        fi
+    fi
+    if [ -f "$h/.zsh_history" ]; then
+        cp -a "$h/.zsh_history" "$UD/zsh_history_raw.txt"
+        zsh_timeline "$h/.zsh_history" > "$UD/zsh_history_timeline.txt"
+        ok "$u: zsh history"
+    fi
+    [ -f "$h/.local/share/fish/fish_history" ] && grabp "$UD" "$h/.local/share/fish/fish_history"
+    # tool-specific histories
+    for f in .msf4/history .python_history .mysql_history .psql_history \
+             .sqlite_history .rediscli_history .node_repl_history .lesshst .viminfo \
+             .local/share/recently-used.xbel; do
+        [ -f "$h/$f" ] && grabp "$UD" "$h/$f"
+    done
+done
+
+# root shells logged by auditd (if installed)
+if command -v ausearch >/dev/null 2>&1; then
+    ausearch -m EXECVE --start "$(date -d "$START_DATE" +%x)" 00:00:00 -i \
+        > "$D/auditd_execve.txt" 2>&1 && ok "auditd: every program executed since $START_DATE"
+fi
+# sudo commands (who ran what as root)
+zgrep -h "sudo:" /var/log/auth.log* > "$D/sudo_commands.txt" 2>/dev/null \
+    && ok "sudo commands from auth.log"
+
+# commands typed in terminals still open are NOT yet in the history files
+OPEN_SHELLS="$(ps -eo user=,pid=,tty=,comm= | awk '$4 ~ /^(bash|zsh|fish)$/ && $3 != "?"')"
+if [ -n "$OPEN_SHELLS" ]; then
+    echo "$OPEN_SHELLS" > "$D/open_shells_at_collection.txt"
+    log "  [WARNING] $(echo "$OPEN_SHELLS" | wc -l) terminal(s) still open: their latest commands"
+    log "            are saved to history only when they close (see open_shells_at_collection.txt)"
+fi
+
+# tmux: full scrollback of every pane = the tools' on-screen output
+if command -v tmux >/dev/null 2>&1; then
+    for entry in "${HOMES[@]}"; do
+        u="${entry%%:*}"
+        panes="$(sudo -u "$u" tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)"
+        [ -z "$panes" ] && continue
+        TD="$D/$u/tmux_screens"; mkdir -p "$TD"
+        while read -r pane; do
+            sudo -u "$u" tmux capture-pane -p -J -S - -t "$pane" \
+                > "$TD/pane_$(echo "$pane" | tr ':.' '__').txt" 2>/dev/null
+        done <<< "$panes"
+        ok "$u: tmux screen content of $(echo "$panes" | wc -l) pane(s)"
+    done
+fi
+
+# =============================================================================
+# 2. TOOL OUTPUTS (known default locations)
+# =============================================================================
+log "2. Tool outputs (default folders)"
+D="$OUT/02_tool_outputs"
+for entry in "${HOMES[@]}"; do
+    u="${entry%%:*}"; h="${entry#*:}"
+    # Metasploit: logs, loot (captured data), local files, spool
+    for p in .msf4/logs .msf4/loot .msf4/local .msf4/spool; do
+        [ -e "$h/$p" ] && grabp "$D/metasploit" "$h/$p"
+    done
+    # sqlmap results
+    for p in .local/share/sqlmap/output .sqlmap/output; do
+        [ -e "$h/$p" ] && grabp "$D/sqlmap" "$h/$p"
+    done
+    # NetExec / CrackMapExec (logs + workspaces)
+    for p in .nxc/logs .nxc/workspaces .cme/logs .cme/workspaces; do
+        [ -e "$h/$p" ] && grabp "$D/netexec" "$h/$p"
+    done
+    # password cracking results
+    for p in .john/john.pot .john/john.log .local/share/john/john.pot \
+             .local/share/hashcat/hashcat.potfile .hashcat/hashcat.potfile; do
+        [ -e "$h/$p" ] && grabp "$D/cracking" "$h/$p"
+    done
+    # OWASP ZAP
+    for p in .ZAP/zap.log .ZAP/session; do
+        [ -e "$h/$p" ] && grabp "$D/zap" "$h/$p"
+    done
+    # wpscan, nuclei config, Burp user config
+    for p in .wpscan .config/nuclei/config.yaml .BurpSuite/UserConfigPro.json .BurpSuite/UserConfigCommunity.json; do
+        [ -e "$h/$p" ] && grabp "$D/other" "$h/$p"
+    done
+    # tmux-logging plugin default output
+    for f in "$h"/tmux-*.log; do grabp "$D/terminal_logs" "$f"; done
+    # sessions recorded from the VM around "docker exec" (exsh function)
+    [ -d "$h/passi_sessions" ] && grabp "$D/session_recordings" "$h/passi_sessions"
+done
+# Responder logs (installed in /opt or /usr/share)
+for p in /usr/share/responder/logs /opt/Responder/logs /opt/responder/logs; do
+    [ -d "$p" ] && grabp "$D/responder" "$p"
+done
+# script(1) typescripts / asciinema recordings in standard places
+for p in /root/typescript /root/.local/share/asciinema; do
+    [ -e "$p" ] && grabp "$D/terminal_logs" "$p"
+done
+[ -z "$(ls -A "$D")" ] && miss "no tool output found in default folders"
+
+# =============================================================================
+# 3. RESULT FILES FOUND (by type, created/changed since START_DATE)
+# =============================================================================
+log "3. Result files since $START_DATE"
+D="$OUT/03_results_found"
+
+# 3a. audit folders given on the command line: copied in full
+for a in "${AUDIT_DIRS[@]}"; do
+    if [ -d "$a" ]; then
+        grabp "$D/audit_dirs" "$a"
+        log "  audit folder '$a': $(find "$a" -type f | wc -l) files"
+    else
+        miss "audit folder '$a' does not exist"
+    fi
+done
+
+# 3b. search by file type
+SEARCH_ROOTS=()
+for entry in "${HOMES[@]}"; do SEARCH_ROOTS+=("${entry#*:}"); done
+SEARCH_ROOTS+=(/tmp /var/tmp /opt)
+
+NAME_EXPR=()
+for pat in "${RESULT_PATTERNS[@]}"; do NAME_EXPR+=(-o -iname "$pat"); done
+NAME_EXPR=("${NAME_EXPR[@]:1}")
+
+LIST="$D/files_found.txt"
+find "${SEARCH_ROOTS[@]}" \( "${PRUNE[@]}" \) -prune -o \
+     -type f -newermt "$START_DATE" \( "${NAME_EXPR[@]}" \) -print 2>/dev/null \
+  | while read -r f; do
+        # skip tool source code / docs (e.g. /opt/sqlmap/sqlmap.py)
+        case "${f,,}" in
+            *.py|*.pyc|*.rb|*.pl|*.go|*.c|*.h|*.js|*.java|*.class|*.jar|*.sh|*.ps1|*.md|*.rst|*.html|*.css|*.yaml|*.yml|*.mo|*.po)
+                continue ;;
+        esac
+        # keep .xml only if it is an nmap / scanner report
+        if [[ "$f" == *.xml ]] && ! head -c 2000 "$f" | grep -qiE 'nmaprun|nessus|openvas|nikto|niktoscan|zap'; then
+            continue
+        fi
+        echo "$f"
+    done | sort -u > "$LIST"
+
+if [ -s "$LIST" ]; then
+    while read -r f; do
+        cp -a --parents "$f" "$D/" 2>/dev/null
+    done < "$LIST"
+    ok "$(wc -l < "$LIST") result files copied (list in files_found.txt)"
+    # detail with size and date
+    while read -r f; do
+        stat -c '%y  %10s bytes  %U  %n' "$f"
+    done < "$LIST" > "$D/files_found_detail.txt"
+else
+    miss "no result file found since $START_DATE"
+fi
+
+# 3c. every file changed in home folders since START_DATE (list only, not copied)
+find "${SEARCH_ROOTS[@]}" \( "${PRUNE[@]}" \) -prune -o -type f -newermt "$START_DATE" \
+     -printf '%TY-%Tm-%Td %TH:%TM  %10s  %u  %p\n' 2>/dev/null \
+  | sort > "$D/all_files_changed_since_start.txt"
+ok "list of all files changed since $START_DATE (not copied)"
+
+# =============================================================================
+# 4. SCREENSHOTS (proof of exploitation)
+# =============================================================================
+log "4. Screenshots since $START_DATE"
+D="$OUT/04_screenshots"
+for entry in "${HOMES[@]}"; do
+    h="${entry#*:}"
+    for dir in "$h/Pictures" "$h/Images" "$h/Pictures/Screenshots" "$h/Images/Captures d’écran"; do
+        [ -d "$dir" ] || continue
+        find "$dir" -maxdepth 2 -type f -newermt "$START_DATE" \
+             \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) -print0 2>/dev/null \
+          | xargs -0 -r cp -a --parents -t "$D/" 2>/dev/null
+    done
+done
+n=$(find "$D" -type f | wc -l)
+[ "$n" -gt 0 ] && ok "$n screenshots" || miss "no screenshot since $START_DATE"
+
+# =============================================================================
+# 5. TOOLS INVENTORY (what was used, which version)
+# =============================================================================
+log "5. Tools inventory"
+D="$OUT/05_tools_inventory"
+run "$D/dpkg_packages.txt" dpkg -l
+command -v snap >/dev/null 2>&1 && run "$D/snap_packages.txt" snap list
+command -v pip3 >/dev/null 2>&1 && run "$D/pip_packages.txt" pip3 list
+command -v pipx >/dev/null 2>&1 && run "$D/pipx_packages.txt" pipx list
+zgrep -h -E "Commandline|Start-Date" /var/log/apt/history.log* > "$D/apt_commands.txt" 2>/dev/null \
+    && ok "apt install history"
+zgrep -h " install " /var/log/dpkg.log* > "$D/dpkg_installs.txt" 2>/dev/null \
+    && ok "dpkg install history"
+
+# tools installed by hand (/opt, git clones, go and local binaries)
+{
+echo "### /opt"; ls -la /opt
+echo; echo "### git repositories in /opt (tool, origin, commit, date)"
+find /opt -maxdepth 3 -name .git -type d 2>/dev/null | while read -r g; do
+    r="$(dirname "$g")"
+    echo "$r | $(git -C "$r" remote get-url origin 2>/dev/null) | $(git -C "$r" log -1 --format='%h %ci' 2>/dev/null)"
+done
+for entry in "${HOMES[@]}"; do
+    h="${entry#*:}"
+    for b in "$h/go/bin" "$h/.local/bin" "$h/.cargo/bin"; do
+        [ -d "$b" ] && { echo; echo "### $b"; ls -la "$b"; }
+    done
+done
+echo; echo "### /usr/local/bin"; ls -la /usr/local/bin
+} > "$D/manual_tools.txt" 2>&1
+ok "manually installed tools"
+
+# versions of common pentest tools
+{
+for t in nmap masscan rustscan sqlmap nikto nuclei ffuf gobuster feroxbuster dirb \
+         wpscan whatweb hydra medusa john hashcat nxc netexec crackmapexec \
+         enum4linux enum4linux-ng smbclient smbmap kerbrute \
+         msfconsole searchsploit tshark tcpdump \
+         testssl testssl.sh sslscan sslyze impacket-secretsdump evil-winrm bloodhound-python; do
+    if command -v "$t" >/dev/null 2>&1; then
+        case "$t" in
+            nmap|masscan|tshark|tcpdump|hydra|sslscan|smbclient) v="$(timeout 10 "$t" --version 2>&1 | head -2 | tr '\n' ' ')" ;;
+            nuclei)   v="$(timeout 10 nuclei -version 2>&1 | tail -1)" ;;
+            ffuf)     v="$(timeout 10 ffuf -V 2>&1 | head -1)" ;;
+            gobuster) v="$(timeout 10 gobuster version 2>&1 | head -1)" ;;
+            nikto)    v="$(timeout 10 nikto -Version 2>&1 | grep -i version | head -1)" ;;
+            msfconsole) v="(path only, version check is slow) $(dpkg -l metasploit-framework 2>/dev/null | awk '/^ii/{print $3}')" ;;
+            *)        v="$(timeout 10 "$t" --version 2>&1 | head -1)" ;;
+        esac
+        printf '%-22s %-40s %s\n' "$t" "$(command -v "$t")" "$v"
+    fi
+done
+echo
+echo "### GUI tools (version from package, not launched)"
+for pkg in burpsuite zaproxy wireshark responder metasploit-framework; do
+    dpkg -l "$pkg" 2>/dev/null | awk '/^ii/{printf "%-22s %s\n", $2, $3}'
+done
+for s in burpsuite zaproxy; do snap list "$s" 2>/dev/null | tail -n +2; done
+} < /dev/null > "$D/tool_versions.txt" 2>&1
+ok "tool versions ($(wc -l < "$D/tool_versions.txt") tools found)"
+
+# =============================================================================
+# 6. CONTEXT (who, from which IP, when)
+# =============================================================================
+log "6. Context"
+D="$OUT/06_context"
+run "$D/ip_addresses.txt" ip a
+run "$D/routes.txt"       ip r
+grabp "$D" /etc/resolv.conf /etc/hosts
+run "$D/timedatectl.txt"  timedatectl
+command -v chronyc >/dev/null 2>&1 && run "$D/chrony_tracking.txt" chronyc tracking
+[ -d /var/log/chrony ] && grabp "$D" /var/log/chrony
+run "$D/last.txt"         last -F
+run "$D/lastb.txt"        lastb -F
+run "$D/processes.txt"    ps auxf
+run "$D/listening_ports.txt" ss -tulpn
+run "$D/os_version.txt"   cat /etc/os-release
+grabp "$D" /var/log/auth.log* /var/log/syslog*
+
+# =============================================================================
+# 7. EXEGOL / DOCKER (Exegol containers + every other tool container/image)
+#    commands, logs, tool results and tool inventories live INSIDE containers
+# =============================================================================
+log "7. Exegol / Docker"
+D="$OUT/07_exegol_docker"
+
+# run a read-only command "inside" a container:
+#  - running container  -> docker exec
+#  - stopped container  -> throw-away copy of its image, no network
+#    (the stopped container itself is NOT started, so its dates stay untouched)
+in_container() {    # in_container <container> <shell command>
+    local c="$1" cmd="$2"
+    if [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = "true" ]; then
+        timeout 120 docker exec "$c" sh -c "$cmd" 2>&1
+    else
+        timeout 120 docker run --rm --network none --entrypoint /bin/sh \
+            "$(docker inspect -f '{{.Config.Image}}' "$c")" -c "$cmd" 2>&1
+    fi
+}
+
+# is this host folder safe and reasonable to copy? (no system folders, < 5 GB)
+copyable_mount() {  # copyable_mount <host_path>
+    local p="$1"
+    [ -d "$p" ] || return 1
+    case "$p" in
+        /|/home|/root|/etc*|/usr*|/var/run*|/run*|/proc*|/sys*|/dev*|/tmp/.X11-unix*|/var/lib/docker*) return 1 ;;
+        */.exegol/exegol-resources*|*/exegol-resources*|*/my-resources*) return 1 ;;
+        */.exegol/workspaces/*) return 1 ;;   # already copied in exegol_workspaces/
+    esac
+    [ "$(du -sm "$p" 2>/dev/null | cut -f1)" -lt 5000 ] 2>/dev/null
+}
+
+# ---- Exegol workspaces + session recordings, read straight from disk ---------
+#      /home/<user>/.exegol/workspaces/<name>/  (logs/*.asciinema.gz inside)
+#      works even if the container was removed or docker is stopped
+for entry in "${HOMES[@]}"; do
+    u="${entry%%:*}"; h="${entry#*:}"
+    [ -d "$h/.exegol/workspaces" ] || continue
+    for ws in "$h/.exegol/workspaces"/*/; do
+        ws="${ws%/}"; wname="$(basename "$ws")"
+        WD="$D/exegol_workspaces/$u/$wname"; mkdir -p "$WD"
+        cp -a "$ws"/. "$WD/" 2>/dev/null
+        nlogs=$(find "$ws/logs" -maxdepth 1 -type f -name '*.asciinema*' 2>/dev/null | wc -l)
+        ok "workspace $ws copied ($(find "$ws" -type f | wc -l) files, $nlogs session recordings)"
+        [ "$nlogs" -eq 0 ] && log "  [WARNING] $ws: no session recording in logs/ (shell logging not enabled?)"
+        # list of recordings: date, size, hash
+        if [ "$nlogs" -gt 0 ]; then
+            ( cd "$ws/logs" && for f in *.asciinema*; do
+                printf '%s  %8s bytes  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" "$f"
+              done ) > "$WD/SESSION_RECORDINGS_LIST.txt"
+        fi
+    done
+done
+[ -d "$D/exegol_workspaces" ] || miss "no Exegol workspace found in any home folder"
+
+if ! command -v docker >/dev/null 2>&1; then
+    miss "docker not installed"
+elif ! docker info >/dev/null 2>&1; then
+    miss "docker installed but not running (start it: systemctl start docker)"
+else
+    # ---- 7a. global Docker view ----------------------------------------------
+    run "$D/docker_version.txt" docker version
+    docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.CreatedAt}}' > "$D/containers_all.txt" 2>&1
+    docker images --digests --format '{{.Repository}}:{{.Tag}}\t{{.Digest}}\t{{.ID}}\t{{.CreatedAt}}\t{{.Size}}' \
+        > "$D/images_all.txt" 2>&1
+    ok "all containers ($(wc -l < "$D/containers_all.txt")) and images ($(wc -l < "$D/images_all.txt"))"
+
+    # image details: version labels, build date, entrypoint (= which tool it is)
+    docker images -q | sort -u | while read -r img; do
+        echo "===== $(docker image inspect -f '{{join .RepoTags ", "}}' "$img") ($img)"
+        docker image inspect -f 'Created: {{.Created}}
+Labels: {{json .Config.Labels}}
+Entrypoint: {{json .Config.Entrypoint}}  Cmd: {{json .Config.Cmd}}' "$img"
+        echo
+    done > "$D/images_details.txt" 2>&1
+    ok "image details (versions, labels, entrypoints)"
+
+    # container history: create/start/stop/run, also of --rm containers now gone
+    timeout 20 docker events --since "$START_DATE" --until "$(date +%s)" \
+        --format '{{.TimeNano}} {{.Type}} {{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.image}}' \
+        2>/dev/null | while read -r ns rest; do
+            echo "$(date -d "@${ns:0:10}" '+%F %T %z')  $rest"
+        done > "$D/docker_events.txt"
+    ok "docker events since $START_DATE (kept in memory since the last docker restart)"
+    journalctl -u docker -u containerd --since "$START_DATE" --no-pager -o short-iso \
+        > "$D/docker_service_journal.txt" 2>&1 && ok "docker service journal"
+
+    command -v exegol >/dev/null 2>&1 && run "$D/exegol_info.txt" exegol info
+    for entry in "${HOMES[@]}"; do
+        h="${entry#*:}"
+        [ -f "$h/.exegol/config.yml" ] && grabp "$D/exegol_config" "$h/.exegol/config.yml"
+    done
+
+    # ---- 7b. every container ------------------------------------------------
+    mapfile -t ALL_CONTAINERS < <(docker ps -a --format '{{.Names}}')
+    [ "${#ALL_CONTAINERS[@]}" -eq 0 ] && miss "no container found"
+
+    for c in "${ALL_CONTAINERS[@]}"; do
+        img="$(docker inspect -f '{{.Config.Image}}' "$c")"
+        if echo "$c $img" | grep -qi exegol; then kind="exegol"; else kind="tool"; fi
+        CD="$D/${kind}_containers/$c"; mkdir -p "$CD"
+        log "  container: $c (image $img, $kind)"
+
+        docker inspect "$c" > "$CD/inspect.json" 2>&1
+        {
+        echo "Name      : $c"
+        echo "Image     : $img"
+        echo "Command   : $(docker inspect -f '{{json .Path}} {{json .Args}}' "$c")"
+        echo "Created   : $(docker inspect -f '{{.Created}}' "$c")"
+        echo "Started   : $(docker inspect -f '{{.State.StartedAt}}' "$c")"
+        echo "Stopped   : $(docker inspect -f '{{.State.FinishedAt}}' "$c")"
+        echo "Status    : $(docker inspect -f '{{.State.Status}} (exit {{.State.ExitCode}})' "$c")"
+        echo "Network   : $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$c")"
+        echo "Privileged: $(docker inspect -f '{{.HostConfig.Privileged}}' "$c")"
+        echo "Mounts    :"
+        docker inspect -f '{{range .Mounts}}  {{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' "$c"
+        } > "$CD/summary.txt" 2>&1
+
+        # what the tool printed (stdout/stderr) = its output for "docker run <tool>"
+        docker logs --timestamps "$c" > "$CD/container_output.txt" 2>&1
+        # files created/changed inside the container = tool outputs + tools added later
+        docker diff "$c" > "$CD/files_changed_in_container.txt" 2>&1
+        ok "$c: summary, command, printed output, changed files"
+
+        # results saved to host folders mounted in the container
+        docker inspect -f '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$c" \
+          | while IFS='|' read -r mtype src dst; do
+                [ "$mtype" = "bind" ] || continue
+                if copyable_mount "$src"; then
+                    mdest="$CD/mounted_folders${dst}"
+                    mkdir -p "$mdest"
+                    cp -a "$src"/. "$mdest/" 2>/dev/null
+                    ok "$c: mounted folder $src -> $dst copied ($(find "$src" -type f | wc -l) files)"
+                fi
+            done
+
+        # ---- Exegol only ------------------------------------------------------
+        [ "$kind" = "exegol" ] || continue
+
+        mkdir -p "$CD/container_files"
+        for p in /root/.zsh_history /root/.bash_history /root/.python_history \
+                 /root/.msf4 /root/.nxc /root/.cme \
+                 /root/.local/share/sqlmap /root/.sqlmap/output \
+                 /root/.john/john.pot /root/.local/share/john \
+                 /root/.local/share/hashcat /root/.hashcat \
+                 /opt/tools/Responder/logs /root/.ZAP/zap.log \
+                 /root/.local/share/asciinema /root/.config/nuclei/config.yaml \
+                 /.exegol; do
+            dest="$CD/container_files$(dirname "$p")"
+            mkdir -p "$dest"
+            docker cp "$c:$p" "$dest/" >/dev/null 2>&1 && ok "$c: $p"
+        done
+        find "$CD/container_files" -type d -empty -delete 2>/dev/null
+
+        # command timeline (Exegol uses zsh)
+        if [ -f "$CD/container_files/root/.zsh_history" ]; then
+            zsh_timeline "$CD/container_files/root/.zsh_history" > "$CD/zsh_history_timeline.txt"
+            n_ts=$(grep -cE '^: [0-9]{9,11}:' "$CD/container_files/root/.zsh_history")
+            ok "$c: zsh timeline ($n_ts timestamped commands = really run)"
+            log "            lines marked [no timestamp] may be Exegol's pre-filled example history"
+        fi
+
+
+        # /workspace if it was not a host folder already copied above
+        ws_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "$c")"
+        if [ -n "$ws_src" ]; then
+            echo "/workspace = $ws_src (copied in exegol_workspaces/)" >> "$CD/summary.txt"
+        elif [ ! -d "$CD/mounted_folders/workspace" ]; then
+            docker cp "$c:/workspace" "$CD/" >/dev/null 2>&1 && ok "$c: /workspace copied from container"
+        fi
+
+        # tools inventory inside the Exegol image (what was available + versions)
+        TI="$CD/tools_inventory"; mkdir -p "$TI"
+        echo "Image labels: $(docker image inspect -f '{{json .Config.Labels}}' "$img" 2>/dev/null)" > "$TI/exegol_image_version.txt"
+        in_container "$c" 'cat /.exegol/build_date /.exegol/version 2>/dev/null; ls -la /.exegol 2>/dev/null' \
+            >> "$TI/exegol_image_version.txt"
+        in_container "$c" 'cat /.exegol/installed_tools.csv 2>/dev/null || echo "installed_tools.csv not present in this image"' \
+            > "$TI/installed_tools_exegol_list.csv"
+        in_container "$c" 'ls -la /opt/tools 2>/dev/null' > "$TI/opt_tools.txt"
+        in_container "$c" 'for r in /opt/tools/*/.git; do d=${r%/.git}; printf "%s | " "$d"; git -C "$d" log -1 --format="%h %ci" 2>/dev/null || echo; done' \
+            > "$TI/opt_tools_git_versions.txt"
+        in_container "$c" 'dpkg -l 2>/dev/null' > "$TI/dpkg_packages.txt"
+        in_container "$c" 'pipx list --short 2>/dev/null || pipx list 2>/dev/null' > "$TI/pipx_tools.txt"
+        in_container "$c" 'ls -la /root/go/bin /usr/local/go/bin /root/.cargo/bin /root/.local/bin 2>/dev/null' > "$TI/go_cargo_local_bin.txt"
+        in_container "$c" 'for t in nmap masscan rustscan nuclei ffuf gobuster feroxbuster sqlmap nikto wpscan hydra john hashcat nxc netexec crackmapexec kerbrute responder evil-winrm certipy bloodhound-python; do p=$(command -v $t 2>/dev/null) && printf "%-20s %s\n" "$t" "$p"; done' \
+            > "$TI/main_tools_paths.txt"
+        ok "$c: tools inventory ($(grep -c . "$TI/opt_tools.txt") entries in /opt/tools)"
+    done
+fi
+
+# =============================================================================
+# INTEGRITY & ARCHIVE
+# =============================================================================
+log "Hashing and archiving"
+( cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
+ok "SHA256SUMS ($(wc -l < "$OUT/SHA256SUMS") files)"
+
+# ---------- where to save: the auditor's Desktop ----------------------------
+# the user who ran sudo; if run directly as root: the user who owns Exegol,
+# otherwise the first real user (home in /home, login shell)
+DEST_USER="${SUDO_USER:-}"
+if [ -z "$DEST_USER" ] || [ "$DEST_USER" = "root" ]; then
+    DEST_USER=""
+    REAL_USERS="$(getent passwd | awk -F: '$3>=1000 && $3<65534 && $6 ~ "^/home/" && $7 !~ /(nologin|false)$/ {print $1}')"
+    for u in $REAL_USERS; do
+        [ -d "$(getent passwd "$u" | cut -d: -f6)/.exegol" ] && { DEST_USER="$u"; break; }
+    done
+    [ -z "$DEST_USER" ] && DEST_USER="$(echo "$REAL_USERS" | head -1)"
+    [ -z "$DEST_USER" ] && DEST_USER="root"
+fi
+DEST_HOME="$(getent passwd "$DEST_USER" | cut -d: -f6)"
+# Desktop folder name depends on the language (Desktop, Bureau, ...)
+DESKTOP="$(sudo -u "$DEST_USER" xdg-user-dir DESKTOP 2>/dev/null)"
+if [ -z "$DESKTOP" ] || [ "$DESKTOP" = "$DEST_HOME" ] || [ ! -d "$DESKTOP" ]; then
+    for d in "$DEST_HOME/Desktop" "$DEST_HOME/Bureau"; do [ -d "$d" ] && DESKTOP="$d" && break; done
+fi
+if [ -z "$DESKTOP" ] || [ ! -d "$DESKTOP" ]; then
+    DESKTOP="$DEST_HOME/Desktop"; mkdir -p "$DESKTOP"; chown "$DEST_USER": "$DESKTOP"
+fi
+
+NAME="$(basename "$OUT")"
+ARCHIVE="$DESKTOP/$NAME.tgz"
+tar czf "$ARCHIVE" -C "$(dirname "$OUT")" "$NAME"
+( cd "$DESKTOP" && sha256sum "$NAME.tgz" > "$NAME.tgz.sha256" )   # name only: still checks after moving both files
+
+{
+echo "============================================================"
+echo " Archive : $ARCHIVE"
+echo " Size    : $(du -h "$ARCHIVE" | cut -f1)"
+echo " SHA256  : $(cut -d' ' -f1 "$ARCHIVE.sha256")"
+echo " Missing items: $(grep -c '\[MISSING\]' "$REPORT")"
+echo " Warnings     : $(grep -c '\[WARNING\]' "$REPORT")"
+echo "============================================================"
+echo " This archive contains CLIENT DATA (results, credentials, captures)."
+echo " Keep it encrypted and destroy it as agreed with the client."
+echo "============================================================"
+} | tee -a "$REPORT"
+
+# copy of the report next to the archive, readable without extracting
+cp "$REPORT" "$DESKTOP/${NAME}_REPORT.txt"
+chown "$DEST_USER": "$ARCHIVE" "$ARCHIVE.sha256" "$DESKTOP/${NAME}_REPORT.txt"
+chmod 600 "$ARCHIVE" "$ARCHIVE.sha256" "$DESKTOP/${NAME}_REPORT.txt"
+
+# the working folder is no longer needed: everything is in the archive
+rm -rf "$OUT"
+
+echo
+echo "Done. 3 files saved on $DEST_USER's Desktop ($DESKTOP):"
+echo "   $NAME.tgz          (all the evidence)"
+echo "   $NAME.tgz.sha256   (its fingerprint)"
+echo "   ${NAME}_REPORT.txt (what was found / missing)"
+echo "Write the SHA256 above in your audit record."
