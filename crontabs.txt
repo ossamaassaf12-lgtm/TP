@@ -1,0 +1,3 @@
+0 3 * * * /root/Scripts/purge_syslog.sh
+@reboot sleep 120 && /root/Scripts/purge_syslog.sh
+0 2 1 * * /usr/bin/find /var/log -type f \( -name "*.log*" -o -name "*.gz" -o -name "*.tgz" -o -name "*.gpg" \) -mtime +365 -exec /usr/bin/wipe -f -s {} +
