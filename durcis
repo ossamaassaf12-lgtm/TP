@@ -1,0 +1,32 @@
+X	X	X		Empêcher un utilisateur non autorisé de lire les informations présentes à l’écran ou d’accéder au système en l’absence de l’utilisateur.	Verrouiller automatiquement l’écran en cas d’inactivité de l’utilisateur.	Sous Windows comme sous Linux :
+Modification des paramètres de session.
+
+Sous linux, la commande : “systemctl unmask sleep.target hibernate.target suspend.target” réactive la mise en veille préalablement désactivée.
+
+La mise en veille ne peut pas être activée sur le système hôte : ceci est incompatible avec son rôle de serveur.
+	X			Limiter les possibilités d’un attaquant.	Supprimer les outils et services qui ne sont pas nécessaires.	Sous Windows :
+Suppression de : Assistance à distance, smb v1, bureau à distance, XBOX, jeux, Microsoft OneDrive, Téléphonie, bluetooth, IPV6.
+ATTENTION : Pas de suppression du bureau à distance pour VMBURS.
+X			X	Limiter les possibilités d’un attaquant.	Supprimer les outils et services qui ne sont pas nécessaires.	Sous Linux :
+Suppression de : telnet, VLC, LibreOffice, bluetooth, IPV6.
+Attention : IpV6 doit être laissé actif sur la VM-Modèle de pentest, car nécessaire à certaines attaques.
+Commandes :
+« apt purge '*telnet*' »
+X		X	X	Limiter les possibilités d’un attaquant.	Désactiver les services en écoute qui ne sont pas utilisés.	Sous Linux :
+Désactivation des services AVAHI (Auto-configuration réseau), CUPS (Serveur d’impression), RPC (Remote Procedure Call).
+Attention : RPC doit être laissé actif sur la VM-Modèle de pentest, car nécessaire à certaines attaques.
+Commandes :
+« apt purge avahi-daemon »
+Remarque : La simple désactivation du service ne fonctionne pas.
+X	X	X	X	Empêcher une infection virale.	Installer un antivirus.	Sous Linux :
+ClamAV.
+Sous Windows :
+Windows Defender (préinstallé).
+X	X		X	Empêcher une infection virale via un support externe.
+Empêcher un boot depuis un système externe.	Désactiver l’exécution automatique des CD et clés USB.	Sous Windows comme sous Linux :
+Modifier les paramètres des périphériques externes.
+X				N’autoriser que les connexions entrantes nécessaires.	Configuration du pare-feu local de la machine.	iptables
+X				Réduire les incohérences de synchronisation de l’heure et l’adapter au SI PASSI.	Désactivation des services NTP.	Mode opératoire (Linux) :
+systemctl disable ntp && systemctl stop ntp
+
+
