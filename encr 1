@@ -1,0 +1,30 @@
+Good, we can continue. Keep their written OK with your audit evidence.
+
+Now, on Debian PC 1 (without the USB)
+
+1. Check the partitions:
+
+bash
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+
+Continue only if the 512 GB disk has just these three, and write down their names:
+
+Type	Mounted on	Example
+vfat	/boot/efi	nvme0n1p1
+ext4	/	nvme0n1p2
+swap (1 GB or more)	[SWAP]	nvme0n1p3
+
+If yours is different, stop and tell me what's different.
+
+2. Check the USB keyboard setting:
+
+bash
+grep -o 'usbcore.authorized_default=[^ ]*' /proc/cmdline
+
+Nothing should appear. If you see 0 or 2, stop and tell me.
+
+3. Install the tool:
+
+bash
+sudo ufw default allow outgoing
+sudo apt update && sudo apt install cryptsetup-initramfs
